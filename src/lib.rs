@@ -288,8 +288,12 @@ const fn add_mod(x: usize, y: usize, m: usize) -> usize {
     debug_assert!(m > 0);
     debug_assert!(x <= m);
     debug_assert!(y <= m);
-    let (z, overflow) = x.overflowing_add(y);
-    (z + (overflow as usize) * (usize::MAX % m + 1)) % m
+    if m.is_power_of_two() {
+        return x.wrapping_add(y) & (m - 1);
+    }
+    let r = m - y;
+    let res = if x < r { x + y } else { x - r };
+    if res < m { res } else { 0 }
 }
 
 /// Returns `(x - y) % m` without risk of underflows if `x - y` is negative.
@@ -300,7 +304,13 @@ const fn sub_mod(x: usize, y: usize, m: usize) -> usize {
     debug_assert!(m > 0);
     debug_assert!(x <= m);
     debug_assert!(y <= m);
-    add_mod(x, m - y, m)
+    if y == 0 {
+        if x == m { 0 } else { x }
+    } else if x >= y {
+        x - y
+    } else {
+        m - (y - x)
+    }
 }
 
 /// Internal structure shared by `CircularBuffer`, `FixedCircularBuffer`, and `HeapCircularBuffer`.
@@ -727,13 +737,13 @@ impl<T> CircularBuffer<T> {
         debug_assert!(self.inner.size <= self.capacity(), "size out-of-bounds");
 
         let start = self.inner.start;
-        let end = add_mod(self.inner.start, self.inner.size, self.capacity());
+        let tail = self.capacity() - start;
 
-        let (front, back) = if start < end {
-            (&self.inner.items[start..end], &[][..])
+        let (front, back) = if self.inner.size <= tail {
+            (&self.inner.items[start..start + self.inner.size], &[][..])
         } else {
             let (back, front) = self.inner.items.split_at(start);
-            (front, &back[..end])
+            (front, &back[..self.inner.size - tail])
         };
 
         // SAFETY: The elements in these slices are guaranteed to be initialized
@@ -779,13 +789,16 @@ impl<T> CircularBuffer<T> {
         debug_assert!(self.inner.size <= self.capacity(), "size out-of-bounds");
 
         let start = self.inner.start;
-        let end = add_mod(self.inner.start, self.inner.size, self.capacity());
+        let tail = self.capacity() - start;
 
-        let (front, back) = if start < end {
-            (&mut self.inner.items[start..end], &mut [][..])
+        let (front, back) = if self.inner.size <= tail {
+            (
+                &mut self.inner.items[start..start + self.inner.size],
+                &mut [][..],
+            )
         } else {
             let (back, front) = self.inner.items.split_at_mut(start);
-            (front, &mut back[..end])
+            (front, &mut back[..self.inner.size - tail])
         };
 
         // SAFETY: The elements in these slices are guaranteed to be initialized
@@ -844,20 +857,23 @@ impl<T> CircularBuffer<T> {
     }
 
     #[inline]
-    fn slices_uninit_mut(&mut self) -> (&mut [MaybeUninit<T>], &mut [MaybeUninit<T>]) {
-        if self.capacity() == 0 {
+    fn slices_uninit_mut(
+        items: &mut [MaybeUninit<T>],
+        start: usize,
+        size: usize,
+    ) -> (&mut [MaybeUninit<T>], &mut [MaybeUninit<T>]) {
+        if items.is_empty() {
             return (&mut [][..], &mut [][..]);
         }
 
-        debug_assert!(self.inner.start < self.capacity(), "start out-of-bounds");
-        debug_assert!(self.inner.size <= self.capacity(), "size out-of-bounds");
+        debug_assert!(start < items.len(), "start out-of-bounds");
+        debug_assert!(size <= items.len(), "size out-of-bounds");
 
-        let start = self.inner.start;
-        let end = add_mod(start, self.inner.size, self.capacity());
+        let end = add_mod(start, size, items.len());
         if end < start {
-            (&mut self.inner.items[end..start], &mut [][..])
+            (&mut items[end..start], &mut [][..])
         } else {
-            let (left, right) = self.inner.items.split_at_mut(end);
+            let (left, right) = items.split_at_mut(end);
             let left = &mut left[..start];
             (right, left)
         }
@@ -866,7 +882,8 @@ impl<T> CircularBuffer<T> {
     #[inline]
     const fn inc_start(&mut self) {
         debug_assert!(self.inner.start < self.capacity(), "start out-of-bounds");
-        self.inner.start = add_mod(self.inner.start, 1, self.capacity());
+        let next = self.inner.start + 1;
+        self.inner.start = if next == self.capacity() { 0 } else { next };
     }
 
     #[inline]
@@ -914,6 +931,14 @@ impl<T> CircularBuffer<T> {
             range.start == 0 || range.end == self.inner.size,
             "range does not include boundary of the buffer"
         );
+
+        if !mem::needs_drop::<T>() {
+            if range.start == 0 {
+                self.inner.start = add_mod(self.inner.start, range.end, self.capacity());
+            }
+            self.inner.size -= range.len();
+            return;
+        }
 
         // Drops all the items in the slice when dropped. This is needed to ensure that all
         // elements are dropped in case a panic occurs during the drop of a single element.
@@ -1298,6 +1323,7 @@ impl<T> CircularBuffer<T> {
     /// assert_eq!(buf.push_back('f'), Some('c'));
     /// assert_eq!(buf, ['d', 'e', 'f']);
     /// ```
+    #[inline]
     pub const fn push_back(&mut self, item: T) -> Option<T> {
         if self.capacity() == 0 {
             // Nothing to do
@@ -1349,6 +1375,7 @@ impl<T> CircularBuffer<T> {
     /// // The buffer is now full; adding more values results in an error
     /// assert_eq!(buf.try_push_back('d'), Err('d'))
     /// ```
+    #[inline]
     pub const fn try_push_back(&mut self, item: T) -> Result<(), T> {
         if self.inner.size >= self.capacity() {
             // At capacity; return the pushed item as error
@@ -1394,6 +1421,7 @@ impl<T> CircularBuffer<T> {
     /// assert_eq!(buf.push_front('f'), Some('c'));
     /// assert_eq!(buf, ['f', 'e', 'd']);
     /// ```
+    #[inline]
     pub const fn push_front(&mut self, item: T) -> Option<T> {
         if self.capacity() == 0 {
             // Nothing to do
@@ -1401,14 +1429,14 @@ impl<T> CircularBuffer<T> {
         }
 
         if self.inner.size >= self.capacity() {
-            // At capacity; need to replace the back item
-            //
-            // SAFETY: if size is greater than 0, the back item is guaranteed to be initialized.
+            // At capacity; need to replace the back item. Because the buffer is full, the back
+            // item is at `(start - 1) % capacity`, which becomes the new `start`.
+            self.dec_start();
+            // SAFETY: if size is greater than 0, all items are guaranteed to be initialized.
             let replaced_item = mem::replace(
-                unsafe { self.back_maybe_uninit_mut().assume_init_mut() },
+                unsafe { self.front_maybe_uninit_mut().assume_init_mut() },
                 item,
             );
-            self.dec_start();
             Some(replaced_item)
         } else {
             // Some uninitialized slots left; insert at the start
@@ -1446,6 +1474,7 @@ impl<T> CircularBuffer<T> {
     /// // The buffer is now full; adding more values results in an error
     /// assert_eq!(buf.try_push_front('d'), Err('d'));
     /// ```
+    #[inline]
     pub const fn try_push_front(&mut self, item: T) -> Result<(), T> {
         if self.inner.size >= self.capacity() {
             // At capacity; return the pushed item as error
@@ -1475,6 +1504,7 @@ impl<T> CircularBuffer<T> {
     /// assert_eq!(buf.pop_back(), Some('a'));
     /// assert_eq!(buf.pop_back(), None);
     /// ```
+    #[inline]
     pub const fn pop_back(&mut self) -> Option<T> {
         if self.capacity() == 0 || self.inner.size == 0 {
             // Nothing to do
@@ -1503,6 +1533,7 @@ impl<T> CircularBuffer<T> {
     /// assert_eq!(buf.pop_front(), Some('c'));
     /// assert_eq!(buf.pop_front(), None);
     /// ```
+    #[inline]
     pub const fn pop_front(&mut self) -> Option<T> {
         if self.capacity() == 0 || self.inner.size == 0 {
             // Nothing to do
@@ -1945,7 +1976,7 @@ where
     /// assert_eq!(buf, [3, 4, 5, 6, 7]);
     /// ```
     pub fn extend_from_slice(&mut self, other: &[T]) {
-        if self.capacity() == 0 {
+        if self.capacity() == 0 || other.is_empty() {
             return;
         }
 
@@ -1955,27 +1986,25 @@ where
         if other.len() < self.capacity() {
             // All the elements of `other` fit into the buffer
             let free_size = self.capacity() - self.inner.size;
-            let final_size = if other.len() < free_size {
-                // All the elements of `other` fit at the back of the buffer
-                self.inner.size + other.len()
-            } else {
+            if other.len() > free_size {
                 // Some of the elements of `other` need to overwrite the front of the buffer
                 let truncate_to = self.capacity() - other.len();
                 self.truncate_front(truncate_to);
-                self.capacity()
-            };
+            }
 
-            let (right, left) = self.slices_uninit_mut();
+            let (right, left) =
+                Self::slices_uninit_mut(&mut self.inner.items, self.inner.start, self.inner.size);
 
             let write_len = core::cmp::min(right.len(), other.len());
             right[..write_len].write_clone_of_slice(&other[..write_len]);
+            self.inner.size += write_len;
 
             let other = &other[write_len..];
-            debug_assert!(left.len() >= other.len());
-            let write_len = other.len();
-            left[..write_len].write_clone_of_slice(other);
-
-            self.inner.size = final_size;
+            if !other.is_empty() {
+                debug_assert!(left.len() >= other.len());
+                left[..other.len()].write_clone_of_slice(other);
+                self.inner.size += other.len();
+            }
         } else {
             // `other` overwrites the whole buffer; get only the last `N` elements from `other` and
             // overwrite
